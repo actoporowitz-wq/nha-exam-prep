@@ -1,0 +1,71 @@
+name: Supabase keep-alive
+
+# Free-tier Supabase projects are paused after ~7 days without activity.
+# This runs every 2 days and makes one lightweight authenticated read
+# through the REST API, which counts as project activity.
+
+on:
+  schedule:
+    # Days 1,3,5,...,31 at 07:37 UTC. The gap never exceeds 2 days, so the
+    # project is always touched well inside the ~7-day inactivity window.
+    # Minute is deliberately off :00 — scheduled runs on the hour are the
+    # most delayed slot on GitHub's shared scheduler.
+    - cron: '37 7 */2 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Read one row via Supabase REST
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Select 1 row from an existing table
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          TABLE: flashcard_recall_progress
+        run: |
+          set -uo pipefail
+
+          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_ANON_KEY}" ]; then
+            echo "::error::SUPABASE_URL and/or SUPABASE_ANON_KEY is missing from repository secrets."
+            exit 1
+          fi
+
+          # Belt and braces: never let the key surface in logs.
+          echo "::add-mask::${SUPABASE_ANON_KEY}"
+
+          base="${SUPABASE_URL%/}"
+          endpoint="${base}/rest/v1/${TABLE}?select=*&limit=1"
+          body="$(mktemp)"
+
+          echo "Pinging ${base}/rest/v1/${TABLE} (select=*&limit=1)"
+
+          code="$(curl -sS -o "${body}" -w '%{http_code}' \
+            --max-time 30 --retry 3 --retry-delay 5 --retry-connrefused \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+            -H "Accept: application/json" \
+            "${endpoint}")" || code="000"
+
+          size="$(wc -c <"${body}" | tr -d '[:space:]')"
+
+          if [ "${code}" = "200" ]; then
+            echo "SUCCESS: HTTP ${code} from '${TABLE}' (${size} bytes). Supabase activity registered."
+            echo "✅ Supabase keep-alive succeeded — HTTP \`${code}\` from \`${TABLE}\`." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          echo "::error::FAILURE: HTTP ${code} from '${TABLE}'. The project was NOT confirmed alive."
+          echo "Response body:"
+          cat "${body}" || true
+          echo
+          echo "❌ Supabase keep-alive failed — HTTP \`${code}\` from \`${TABLE}\`." >> "${GITHUB_STEP_SUMMARY}"
+          exit 1
