@@ -26,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+
       - name: Select 1 row from an existing table
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -34,24 +36,62 @@ jobs:
         run: |
           set -uo pipefail
 
-          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_ANON_KEY}" ]; then
-            echo "::error::SUPABASE_URL and/or SUPABASE_ANON_KEY is missing from repository secrets."
+          url="${SUPABASE_URL}"
+          key="${SUPABASE_ANON_KEY}"
+          origin="repository secrets"
+
+          # Repository secrets win when set. If they are absent, fall back to
+          # the values the site already ships publicly in index.html: the anon
+          # key is served to every browser that loads the site, so reading it
+          # here exposes nothing new. Matched by constant NAME, not by line
+          # number, so ordinary edits to index.html do not break it.
+          if [ -z "${url}" ] || [ -z "${key}" ]; then
+            origin="index.html (repository secrets not set)"
+
+            if [ ! -f index.html ]; then
+              echo "::error::No repository secrets are set and index.html is missing — cannot resolve Supabase credentials."
+              exit 1
+            fi
+
+            if [ -z "${url}" ]; then
+              url="$(grep -oE "const[[:space:]]+SUPABASE_URL[[:space:]]*=[[:space:]]*'[^']+'" index.html | head -1 | sed -E "s/.*'([^']+)'.*/\1/")"
+            fi
+            if [ -z "${key}" ]; then
+              key="$(grep -oE "const[[:space:]]+SUPABASE_ANON_KEY[[:space:]]*=[[:space:]]*'[^']+'" index.html | head -1 | sed -E "s/.*'([^']+)'.*/\1/")"
+            fi
+          fi
+
+          # Mask before the key can reach any log line. Nothing above prints it.
+          if [ -n "${key}" ]; then
+            echo "::add-mask::${key}"
+          fi
+
+          if [ -z "${url}" ] || [ -z "${key}" ]; then
+            echo "::error::Could not resolve the Supabase URL and/or anon key from ${origin}."
+            echo "::error::If the SUPABASE_ANON_KEY constant in index.html was renamed, set the repository secrets instead."
             exit 1
           fi
 
-          # Belt and braces: never let the key surface in logs.
-          echo "::add-mask::${SUPABASE_ANON_KEY}"
+          # Sanity-check the key shape without revealing it.
+          case "${key}" in
+            eyJ*) ;;
+            *)
+              echo "::error::The resolved anon key is not a JWT — check the SUPABASE_ANON_KEY constant in index.html."
+              exit 1
+              ;;
+          esac
 
-          base="${SUPABASE_URL%/}"
+          base="${url%/}"
           endpoint="${base}/rest/v1/${TABLE}?select=*&limit=1"
           body="$(mktemp)"
 
+          echo "Credential source: ${origin}"
           echo "Pinging ${base}/rest/v1/${TABLE} (select=*&limit=1)"
 
           code="$(curl -sS -o "${body}" -w '%{http_code}' \
             --max-time 30 --retry 3 --retry-delay 5 --retry-connrefused \
-            -H "apikey: ${SUPABASE_ANON_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+            -H "apikey: ${key}" \
+            -H "Authorization: Bearer ${key}" \
             -H "Accept: application/json" \
             "${endpoint}")" || code="000"
 
@@ -59,7 +99,7 @@ jobs:
 
           if [ "${code}" = "200" ]; then
             echo "SUCCESS: HTTP ${code} from '${TABLE}' (${size} bytes). Supabase activity registered."
-            echo "✅ Supabase keep-alive succeeded — HTTP \`${code}\` from \`${TABLE}\`." >> "${GITHUB_STEP_SUMMARY}"
+            echo "✅ Supabase keep-alive succeeded — HTTP \`${code}\` from \`${TABLE}\` (via ${origin})." >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
 
@@ -67,7 +107,7 @@ jobs:
           echo "Response body:"
           cat "${body}" || true
           echo
-          echo "❌ Supabase keep-alive failed — HTTP \`${code}\` from \`${TABLE}\`." >> "${GITHUB_STEP_SUMMARY}"
+          echo "❌ Supabase keep-alive failed — HTTP \`${code}\` from \`${TABLE}\` (via ${origin})." >> "${GITHUB_STEP_SUMMARY}"
           exit 1
 
   keep-workflow-enabled:
